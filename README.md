@@ -1,0 +1,1 @@
+# home-assistant-alarmo-zigbee2mqtt-blueprint
