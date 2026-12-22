@@ -1,0 +1,498 @@
+blueprint:
+  name: Frient keypad (Zigbee2MQTT) <-> Alarmo
+  description: >
+    Two-way sync between one Frient/Develco keypad (KEPZB-110 / KEYZB-110) on
+    **Zigbee2MQTT** and one **Alarmo** panel.
+
+
+    Alarmo is the source of truth: PIN codes and RFID tags are Alarmo users,
+    and Alarmo decides whether a code is needed. The keypad gets a real answer
+    to every request: accepted, wrong code, not ready (e.g. a window is open)
+    or already disarmed. It also gets the entry/exit countdown.
+
+
+    Requires Alarmo 1.9.2 or newer. Do not enable "Retain" on the keypad in
+    Zigbee2MQTT, or an old arm/disarm request could be replayed on restart.
+  domain: automation
+  homeassistant:
+    min_version: 2024.10.0
+  input:
+    keypad_name:
+      name: Keypad friendly name
+      description: >
+        The keypad's friendly name, exactly as shown in Zigbee2MQTT.
+        Example: Keypad
+      selector:
+        text:
+    alarm_panel:
+      name: Alarmo panel
+      selector:
+        entity:
+          filter:
+            - integration: alarmo
+              domain: alarm_control_panel
+    emergency_action:
+      name: SOS button action
+      description: Runs when the SOS button on the keypad is pressed.
+      default: []
+      selector:
+        action: {}
+
+    arm_refused_action:
+      name: Arming refused action
+      description: >
+        Runs when Alarmo refuses to arm (not for wrong codes), also when that
+        happens at the end of the exit delay or from a dashboard. The open
+        sensors are in `trigger.event.data.sensors`, the cause in
+        `trigger.event.data.reason`. With several keypads, set this in only one.
+      default: []
+      selector:
+        action: {}
+
+    duress:
+      name: Duress code
+      icon: mdi:account-alert
+      collapsed: true
+      description: >
+        A code to use under threat. The button works normally and the keypad
+        reacts exactly as usual, while your silent action runs.
+      input:
+        duress_code:
+          name: Duress code
+          description: >
+            Leave empty to disable. Must differ from every normal and special
+            code.
+          default: ""
+          selector:
+            text:
+              type: password
+        duress_alarmo_code:
+          name: Alarmo code to use instead
+          description: >
+            A normal, working Alarmo code that is sent in place of the duress
+            code, so Alarmo shows an ordinary user too. If left empty, the
+            duress code itself is sent and must be added as a user in Alarmo.
+          default: ""
+          selector:
+            text:
+              type: password
+        duress_action:
+          name: Silent action
+          description: >
+            For example a notification to someone you trust. Avoid sounds,
+            lights, and notifications on a phone that may be in view.
+          default: []
+          selector:
+            action: {}
+
+    buttons:
+      name: Arm buttons
+      icon: mdi:shield-home
+      collapsed: true
+      description: >
+        Which Alarmo mode each button arms. The mode must be enabled in Alarmo.
+      input:
+        day_mode:
+          name: Home/Day button
+          default: home
+          selector: &mode_selector
+            select:
+              options:
+                - label: Home
+                  value: home
+                - label: Night
+                  value: night
+                - label: Away
+                  value: away
+                - label: Vacation
+                  value: vacation
+                - label: Custom bypass
+                  value: custom
+        night_mode:
+          name: Night button
+          default: night
+          selector: *mode_selector
+        away_mode:
+          name: Away button
+          default: away
+          selector: *mode_selector
+
+    sounds:
+      name: Keypad sounds
+      icon: mdi:volume-high
+      collapsed: true
+      input:
+        sound_exit:
+          name: Beep during exit delay
+          default: true
+          selector:
+            boolean:
+        sound_entry:
+          name: Beep during entry delay
+          default: true
+          selector:
+            boolean:
+        sound_alarm:
+          name: Sound when the alarm is triggered
+          default: true
+          selector:
+            boolean:
+
+    special_1:
+      name: Special code 1
+      icon: mdi:gesture-tap-button
+      collapsed: true
+      description: >
+        Run your own action when this code (or RFID tag) is used with any
+        arm/disarm button.
+      input:
+        special_code_1:
+          name: Code
+          description: Leave empty to disable.
+          default: ""
+          selector:
+            text:
+              type: password
+        special_forward_1:
+          name: Also send the code to Alarmo
+          description: >
+            Off: only the action runs. On: Alarmo also arms/disarms, if the
+            code belongs to an Alarmo user. The action runs either way.
+          default: false
+          selector:
+            boolean:
+        special_action_1:
+          name: Action
+          default: []
+          selector:
+            action: {}
+    special_2:
+      name: Special code 2
+      icon: mdi:gesture-tap-button
+      collapsed: true
+      input:
+        special_code_2:
+          name: Code
+          description: Leave empty to disable.
+          default: ""
+          selector:
+            text:
+              type: password
+        special_forward_2:
+          name: Also send the code to Alarmo
+          default: false
+          selector:
+            boolean:
+        special_action_2:
+          name: Action
+          default: []
+          selector:
+            action: {}
+    special_3:
+      name: Special code 3
+      icon: mdi:gesture-tap-button
+      collapsed: true
+      input:
+        special_code_3:
+          name: Code
+          description: Leave empty to disable.
+          default: ""
+          selector:
+            text:
+              type: password
+        special_forward_3:
+          name: Also send the code to Alarmo
+          default: false
+          selector:
+            boolean:
+        special_action_3:
+          name: Action
+          default: []
+          selector:
+            action: {}
+
+    advanced:
+      name: Advanced
+      icon: mdi:cog
+      collapsed: true
+      input:
+        base_topic:
+          name: Zigbee2MQTT base topic
+          default: zigbee2mqtt
+          selector:
+            text:
+        keypad_id:
+          name: Keypad number
+          description: >
+            With more than one keypad, create one automation per keypad and give
+            each a different number.
+          default: 1
+          selector:
+            number:
+              min: 1
+              max: 999
+              mode: box
+
+# Parallel, so that a long-running user action can never delay a disarm.
+mode: parallel
+max: 25
+
+trigger_variables:
+  base_topic: !input base_topic
+  keypad_name: !input keypad_name
+
+variables:
+  base_topic: !input base_topic
+  keypad_name: !input keypad_name
+  panel: !input alarm_panel
+  keypad_id: !input keypad_id
+  set_topic: "{{ base_topic }}/{{ keypad_name }}/set"
+  button_modes:
+    arm_day_zones: !input day_mode
+    arm_night_zones: !input night_mode
+    arm_all_zones: !input away_mode
+  special_codes:
+    - !input special_code_1
+    - !input special_code_2
+    - !input special_code_3
+  special_forwards:
+    - !input special_forward_1
+    - !input special_forward_2
+    - !input special_forward_3
+  duress_code: !input duress_code
+  duress_alarmo_code: !input duress_alarmo_code
+  sound_exit: !input sound_exit
+  sound_entry: !input sound_entry
+  sound_alarm: !input sound_alarm
+  # Alarmo state -> keypad mode. The keypad has no vacation/custom indication,
+  # so those are shown as fully armed.
+  state_to_keypad:
+    disarmed: disarm
+    arming: exit_delay
+    pending: entry_delay
+    triggered: in_alarm
+    armed_home: arm_day_zones
+    armed_night: arm_night_zones
+    armed_away: arm_all_zones
+    armed_vacation: arm_all_zones
+    armed_custom_bypass: arm_all_zones
+
+  # Details of an Alarmo result event (0 / false for other triggers).
+  result_context: >
+    {{ trigger.event.data.context_id | default(0, true) | int(0)
+       if trigger.id in ['alarmo_success', 'alarmo_failed'] else 0 }}
+  from_this_keypad: "{{ result_context // 1000 == keypad_id | int }}"
+  arm_refused: >
+    {{ trigger.id == 'alarmo_failed' and trigger.event.data.reason != 'invalid_code'
+       and trigger.event.data.command | default('') != 'disarm' }}
+
+triggers:
+  - trigger: mqtt
+    id: keypad
+    topic: "{{ base_topic }}/{{ keypad_name }}"
+  # Retained by Zigbee2MQTT, so this also fires when Home Assistant starts.
+  - trigger: mqtt
+    id: z2m_status
+    topic: "{{ base_topic }}/bridge/state"
+  - trigger: state
+    id: panel_state
+    entity_id: !input alarm_panel
+    to: null
+  - trigger: event
+    id: alarmo_success
+    event_type: alarmo_command_success
+    event_data:
+      entity_id: !input alarm_panel
+  - trigger: event
+    id: alarmo_failed
+    event_type: alarmo_failed_to_arm
+    event_data:
+      entity_id: !input alarm_panel
+
+# Ignore battery/tamper reports, "offline" messages, and results of commands
+# that did not come from this keypad (except a refusal to arm, handled below).
+conditions:
+  - condition: template
+    value_template: >
+      {% if trigger.id == 'keypad' %}
+        {{ trigger.payload_json is mapping
+           and trigger.payload_json.action | default('', true) in
+             ['disarm', 'arm_day_zones', 'arm_night_zones', 'arm_all_zones', 'emergency'] }}
+      {% elif trigger.id == 'z2m_status' %}
+        {{ 'online' in trigger.payload }}
+      {% elif trigger.id in ['alarmo_success', 'alarmo_failed'] %}
+        {{ from_this_keypad or arm_refused }}
+      {% else %}
+        true
+      {% endif %}
+
+actions:
+  - choose:
+      # ----------------------------------------------------------------------
+      # SOS button
+      # ----------------------------------------------------------------------
+      - conditions: "{{ trigger.id == 'keypad' and trigger.payload_json.action == 'emergency' }}"
+        sequence: !input emergency_action
+
+      # ----------------------------------------------------------------------
+      # Keypad request -> special action and/or Alarmo
+      # ----------------------------------------------------------------------
+      - conditions:
+          - condition: trigger
+            id: keypad
+        sequence:
+          - variables:
+              # Kept inside a dict: a bare "{{ code }}" would be turned into a
+              # number by Home Assistant, which damages some codes and tags.
+              request: >
+                {% set p = trigger.payload_json %}
+                {% set code = p.action_code | default('', true) | string %}
+                {% set codes = special_codes | map('string') | map('trim') | list %}
+                {% set duress = code != '' and code == duress_code | string | trim %}
+                {% set special = codes.index(code) + 1 if code != '' and code in codes else 0 %}
+                {% set stand_in = duress_alarmo_code | string | trim %}
+                {{ {'code': stand_in if duress and stand_in != '' else code,
+                    'mode': button_modes.get(p.action, 'disarm'),
+                    'transaction': p.action_transaction | default(999) | int(999),
+                    'duress': duress,
+                    'special': 0 if duress else special} }}
+              state_now: "{{ states(panel) }}"
+              alarmo_wanted: >
+                {{ request.special == 0 or special_forwards[request.special - 1] }}
+              # Alarmo stays silent when asked for the mode it is already in.
+              already_armed: >
+                {{ state_now == ('armed_custom_bypass' if request.mode == 'custom'
+                                 else 'armed_' ~ request.mode) }}
+          - choose:
+              - conditions: "{{ alarmo_wanted and not already_armed and request.mode == 'disarm' }}"
+                sequence:
+                  - action: alarmo.disarm
+                    continue_on_error: true
+                    data: >
+                      {{ {'entity_id': panel, 'code': request.code,
+                          'context_id': keypad_id | int * 1000 + request.transaction} }}
+              - conditions: "{{ alarmo_wanted and not already_armed }}"
+                sequence:
+                  - action: alarmo.arm
+                    continue_on_error: true
+                    data: >
+                      {{ {'entity_id': panel, 'code': request.code, 'mode': request.mode,
+                          'context_id': keypad_id | int * 1000 + request.transaction} }}
+            # Alarmo will not answer, so confirm the unchanged state ourselves.
+            default:
+              - if: "{{ request.transaction <= 255 }}"
+                then:
+                  - action: mqtt.publish
+                    continue_on_error: true
+                    data: >
+                      {% set mode = state_to_keypad.get(state_now, 'not_ready') %}
+                      {{ {'topic': set_topic, 'payload': {'arm_mode': {
+                            'transaction': request.transaction,
+                            'mode': 'not_ready' if mode in ['exit_delay', 'entry_delay', 'in_alarm'] else mode
+                         }} | to_json} }}
+          - choose:
+              - conditions: "{{ request.duress }}"
+                sequence: !input duress_action
+              - conditions: "{{ request.special == 1 }}"
+                sequence: !input special_action_1
+              - conditions: "{{ request.special == 2 }}"
+                sequence: !input special_action_2
+              - conditions: "{{ request.special == 3 }}"
+                sequence: !input special_action_3
+
+      # ----------------------------------------------------------------------
+      # Alarmo's verdict -> answer to the keypad's request
+      # ----------------------------------------------------------------------
+      - conditions:
+          - condition: trigger
+            id:
+              - alarmo_success
+              - alarmo_failed
+        sequence:
+          - variables:
+              transaction: "{{ result_context % 1000 }}"
+          - if: "{{ from_this_keypad and transaction <= 255 }}"
+            then:
+              - action: mqtt.publish
+                continue_on_error: true
+                data: >
+                  {% set e = trigger.event.data %}
+                  {% if trigger.id == 'alarmo_success' %}
+                    {% set mode = 'disarm' if e.action == 'disarm' else
+                       {'home': 'arm_day_zones', 'night': 'arm_night_zones'}.get(e.mode, 'arm_all_zones') %}
+                  {% elif e.reason == 'invalid_code' %}
+                    {% set mode = 'invalid_code' %}
+                  {% elif e.reason == 'not_allowed' and e.command == 'disarm' %}
+                    {% set mode = 'already_disarmed' %}
+                  {% else %}
+                    {% set mode = 'not_ready' %}
+                  {% endif %}
+                  {{ {'topic': set_topic, 'payload': {'arm_mode': {
+                        'transaction': transaction, 'mode': mode}} | to_json} }}
+          - condition: template
+            value_template: "{{ arm_refused }}"
+          - parallel:
+              - sequence: !input arm_refused_action
+              # Refused without a pending keypad request, typically because a
+              # door was still open when the exit delay ended: show "not ready"
+              # for 5 seconds, then the real state again.
+              - sequence:
+                  - condition: template
+                    value_template: >
+                      {{ result_context == 0 and trigger.event.data.reason == 'open_sensors' }}
+                  - delay:
+                      seconds: 1
+                  - variables:
+                      state_before: "{{ states(panel) }}"
+                      changed_before: "{{ states[panel].last_changed | string }}"
+                  - condition: template
+                    value_template: >
+                      {{ state_before in state_to_keypad
+                         and state_before not in ['arming', 'pending', 'triggered'] }}
+                  - action: mqtt.publish
+                    continue_on_error: true
+                    data: >
+                      {{ {'topic': set_topic, 'payload': {'arm_mode': {
+                            'mode': 'not_ready', 'audiblenotif': 1}} | to_json} }}
+                  - delay:
+                      seconds: 5
+                  # If the state changed meanwhile, the keypad already knows.
+                  - condition: template
+                    value_template: "{{ states[panel].last_changed | string == changed_before | string }}"
+                  - action: mqtt.publish
+                    data: >
+                      {{ {'topic': set_topic, 'payload': {'arm_mode': {
+                            'mode': state_to_keypad[state_before], 'audiblenotif': 1}} | to_json} }}
+
+      # ----------------------------------------------------------------------
+      # Alarmo state -> keypad status (also resent when Zigbee2MQTT restarts,
+      # because Zigbee2MQTT forgets the last status)
+      # ----------------------------------------------------------------------
+      - conditions:
+          - condition: trigger
+            id:
+              - panel_state
+              - z2m_status
+        sequence:
+          # The keypad expects the answer to its request before the new status.
+          - delay:
+              milliseconds: 500
+          - variables:
+              state_now: "{{ states(panel) }}"
+          - condition: template
+            value_template: >
+              {{ state_now in state_to_keypad
+                 and (trigger.id == 'z2m_status' or trigger.to_state.state == state_now) }}
+          - action: mqtt.publish
+            data: >
+              {% set msg = {
+                'mode': state_to_keypad[state_now],
+                'audiblenotif': {'arming': sound_exit, 'pending': sound_entry,
+                                 'triggered': sound_alarm}.get(state_now, true) | int
+              } %}
+              {% if state_now in ['arming', 'pending'] %}
+                {% set total = state_attr(panel, 'delay') | int(0) %}
+                {% set elapsed = (now() - states[panel].last_changed).total_seconds() %}
+                {% set msg = dict(msg, delay=[[(total - elapsed) | round | int, 0] | max, 255] | min) %}
+              {% endif %}
+              {{ {'topic': set_topic, 'payload': {'arm_mode': msg} | to_json} }}
