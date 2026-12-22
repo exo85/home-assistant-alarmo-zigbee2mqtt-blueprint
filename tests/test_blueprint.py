@@ -7,9 +7,14 @@ and paho-mqtt installed:
     ln -s /path/to/this/repo/tests/test_blueprint.py tests/
     PYTHONPATH=. python -m pytest tests/test_blueprint.py
 
+test_master_panel needs Alarmo 1.10.20, and test_entry_delay_shortened needs a
+version with an entry delay per sensor. On recent Home Assistant versions,
+Alarmo's tests/helpers.py may need two changes: `create=True` on the
+start_http_server_and_save_config patch, and config entry version "1.0.0".
+
 All codes in this file are made-up test values.
 """
-import asyncio, json, os, shutil
+import asyncio, copy, json, os, shutil
 from pathlib import Path
 import pytest
 from homeassistant.setup import async_setup_component
@@ -34,25 +39,32 @@ class Rig:
         async_fire_mqtt_message(s.hass, "zigbee2mqtt/Keypad", json.dumps({"action": SA[btn], "action_code": code, "action_zone": 23, "action_transaction": t, "battery": 90, **kw}))
         await s.hass.async_block_till_done(); await s.settle()
         return [m for _, m in s.sent()]
-    def state(s): return s.hass.states.get(P).state
+    def state(s, e=P): return s.hass.states.get(e).state
+    async def alarmo(s, service, entity, **kw):
+        await s.hass.services.async_call("alarmo", service, {"entity_id": entity, "code": "1234", **kw}, blocking=True)
+        await s.hass.async_block_till_done(); await s.settle()
 
 @pytest.fixture
 async def make(hass, mqtt_mock, enable_custom_integrations):
     cms = []
-    async def _make(bp=NEW, inputs=None, exit_time=0, sensor=None, exit_ok=False, code_arm=True, codes=("1234",), extra=()):
+    async def _make(bp=NEW, inputs=None, exit_time=0, sensor=None, exit_ok=False, code_arm=True, codes=("1234",), extra=(), panel=P, areas=1, load=True, second_door=None):
         area = AreaFactory.create_area(modes=["armed_away", "armed_home", "armed_night"], armed_away_exit_time=exit_time, armed_night_enabled=True, code_arm_required=code_arm, armed_away_entry_time=30)
         sensors = []
         if sensor:
             hass.states.async_set("binary_sensor.door", sensor)
             sensors = [SensorFactory.create_door_sensor(entity_id="binary_sensor.door", name="Door", area="area_1", modes=["armed_away"], allow_open=False, use_exit_delay=exit_ok, use_entry_delay=True, auto_bypass=False)]
+        if second_door:
+            hass.states.async_set("binary_sensor.door2", "off")
+            sensors.append(SensorFactory.create_door_sensor(entity_id="binary_sensor.door2", name="Door 2", area="area_1", modes=["armed_away"], allow_open=False, use_exit_delay=False, use_entry_delay=True, auto_bypass=False, entry_delay=second_door))
+        all_areas = [{**copy.deepcopy(area), "area_id": f"area_{i}", "name": f"Test Area {i}"} for i in range(1, areas + 1)]
         users = {f"u{i}": UserFactory.create_user(user_id=f"u{i}", name=f"User{i}", code=c) for i, c in enumerate(codes)}
-        st, entry = setup_alarmo_entry(hass, areas=[area], sensors=sensors, entry_id="x", users=users)
+        st, entry = setup_alarmo_entry(hass, areas=all_areas, sensors=sensors, entry_id="x", users=users, master_enabled=areas > 1)
         cm = patch_alarmo_integration_dependencies(st); cm.__enter__(); cms.append(cm)
-        assert await hass.config_entries.async_setup(entry.entry_id)
+        if load: assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         d = hass.config.path("blueprints/automation/t" + str(os.getpid())); os.makedirs(d, exist_ok=True)
         shutil.copy(bp, d + "/bp.yaml")
-        base = {"keypad_name": "Keypad", "alarm_panel": P}
+        base = {"keypad_name": "Keypad", "alarm_panel": panel}
         autos = [{"id": "a", "alias": "a", "use_blueprint": {"path": f"t{os.getpid()}/bp.yaml", "input": {**base, **(inputs or {})}}}]
         autos += [{"id": f"e{i}", "alias": f"e{i}", "use_blueprint": {"path": f"t{os.getpid()}/bp.yaml", "input": {**base, **x}}} for i, x in enumerate(extra)]
         assert await async_setup_component(hass, "automation", {"automation": autos})
@@ -196,3 +208,73 @@ async def test_add_state_change_during_hold(make, hass):
     await asyncio.sleep(1.5); assert [m["mode"] for _, m in r.sent()] == ["not_ready"]
     m = await r.press("day", "1234"); assert m[-1]["mode"] == "arm_day_zones"
     await asyncio.sleep(5); assert r.sent() == []
+
+# ---- found in review ----
+P2, MASTER = "alarm_control_panel.test_area_2", "alarm_control_panel.master"
+
+async def test_master_panel(make):
+    r = await make(panel=MASTER, areas=2)
+    assert await r.press("away", "9999") == [{"transaction": 7, "mode": "invalid_code"}]
+    m = await r.press("away", "1234"); assert m[0] == {"transaction": 7, "mode": "arm_all_zones"} and r.state(P2) == "armed_away"
+    # one area switched to another mode: the master still reads armed_away, but Away must re-arm that area
+    await r.alarmo("arm", P, mode="home"); assert (r.state(P), r.state(MASTER)) == ("armed_home", "armed_away")
+    m = await r.press("away", "1234"); assert m[0] == {"transaction": 7, "mode": "arm_all_zones"} and r.state(P) == "armed_away"
+    m = await r.press("disarm", "1234"); assert [x for x in m if "transaction" in x] == [{"transaction": 7, "mode": "disarm"}]
+    assert {r.state(P), r.state(P2), r.state(MASTER)} == {"disarmed"}
+    assert await r.press("disarm", "1234") == [{"transaction": 7, "mode": "already_disarmed"}]
+
+@pytest.mark.parametrize("how", ["never loaded", "unloaded"])
+async def test_alarmo_missing(make, hass, how):
+    d, s1 = async_mock_service(hass, "test", "duress"), async_mock_service(hass, "test", "one")
+    r = await make(load=how != "never loaded", inputs={"duress_code": "6666", "duress_alarmo_code": "1234", "duress_action": [{"action": "test.duress"}],
+        "special_code_1": "7777", "special_forward_1": True, "special_action_1": [{"action": "test.one"}]})
+    if how == "unloaded": hass.states.async_set(P, "unavailable"); hass.services.async_remove("alarmo", "disarm"); hass.services.async_remove("alarmo", "arm")
+    assert await r.press("disarm", "6666") == [{"transaction": 7, "mode": "not_ready"}] and len(d) == 1
+    assert await r.press("away", "7777") == [{"transaction": 7, "mode": "not_ready"}] and len(s1) == 1
+    assert await r.press("away", "1234") == [{"transaction": 7, "mode": "not_ready"}]
+
+async def test_entry_delay_shortened(make, hass):
+    r = await make(sensor="off", second_door=10); await r.press("away", "1234")
+    hass.states.async_set("binary_sensor.door", "on"); await hass.async_block_till_done(); await asyncio.sleep(2)
+    m = [x for _, x in r.sent()]; assert len(m) == 1 and m[0]["delay"] in (29, 30), m
+    hass.states.async_set("binary_sensor.door2", "on"); await hass.async_block_till_done(); await r.settle()
+    m = [x for _, x in r.sent()]; assert len(m) == 1 and m[0]["mode"] == "entry_delay" and m[0]["delay"] in (9, 10), m
+
+async def test_repeat_and_wrong_moment(make, hass):
+    c = async_mock_service(hass, "test", "refused")
+    r = await make(exit_time=60, sensor="off", inputs={"arm_refused_action": [{"action": "test.refused"}]})
+    assert len(await r.press("away", "1234", 1)) == 2 and r.state() == "arming"
+    assert await r.press("away", "1234", 2) == [{"transaction": 2, "mode": "arm_all_zones"}] and r.state() == "arming"
+    assert await r.press("day", "1234", 3) == [{"transaction": 3, "mode": "not_ready"}]
+    await advance_time(hass, 61); hass.states.async_set("binary_sensor.door", "on"); await hass.async_block_till_done(); await r.settle()
+    assert r.state() == "pending"
+    assert await r.press("away", "1234", 4) == [{"transaction": 4, "mode": "not_ready"}] and r.state() == "pending"
+    assert await r.press("disarm", "9999", 5) == [{"transaction": 5, "mode": "invalid_code"}] and r.state() == "pending"
+    assert (await r.press("disarm", "1234", 6))[0] == {"transaction": 6, "mode": "disarm"} and r.state() == "disarmed"
+    assert not c
+
+async def test_remapped_buttons_echo_request(make):
+    r = await make(inputs={"day_mode": "away", "away_mode": "home"})
+    assert await r.press("day", "1234") == [{"transaction": 7, "mode": "arm_day_zones"}, {"mode": "arm_all_zones", "audiblenotif": 1}]
+    assert await r.press("day", "1234") == [{"transaction": 7, "mode": "arm_day_zones"}]
+    assert await r.press("away", "1234") == [{"transaction": 7, "mode": "arm_all_zones"}, {"mode": "arm_day_zones", "audiblenotif": 1}]
+
+async def test_empty_inputs_in_yaml(make):
+    r = await make(codes=("1234", "6666"), inputs={"duress_code": "6666", "duress_alarmo_code": None, "special_code_1": None})
+    await r.press("away", "1234"); await r.press("disarm", "6666"); assert r.state() == "disarmed"
+
+@pytest.mark.parametrize("t", [None, "x", 256, 5000, -1])
+async def test_odd_transaction(make, t):
+    r = await make(); m = await r.press("away", "1234", t)
+    assert r.state() == "armed_away" and m == [{"mode": "arm_all_zones", "audiblenotif": 1}]
+
+async def test_stuck_actions_do_not_block_disarm(make, hass):
+    stuck = [{"wait_for_trigger": [{"trigger": "event", "event_type": "never"}]}]
+    r = await make(inputs={"emergency_action": stuck}); await r.press("away", "1234")
+    try:
+        for i in range(40): async_fire_mqtt_message(hass, "zigbee2mqtt/Keypad", '{"action":"emergency"}')
+        await asyncio.sleep(1); r.sent()
+        async_fire_mqtt_message(hass, "zigbee2mqtt/Keypad", json.dumps({"action": "disarm", "action_code": "1234", "action_transaction": 9}))
+        await asyncio.sleep(1.5); assert r.state() == "disarmed" and r.sent()[0][1] == {"transaction": 9, "mode": "disarm"}
+    finally:
+        await hass.services.async_call("automation", "turn_off", {"entity_id": "automation.a"}, blocking=True)

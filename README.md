@@ -7,8 +7,8 @@ A Home Assistant automation blueprint that connects a Frient KEPZB-110 keypad
 Alarmo stays in charge: it checks every PIN and RFID tag, and decides whether a
 code is needed. The keypad sends requests and shows the result.
 
-> **Status:** tested against real Home Assistant (2026.2.3) and Alarmo (1.10.20)
-> code with simulated MQTT. Not yet confirmed on a physical keypad.
+> **Status:** tested with the real code of Home Assistant 2026.10.4 and Alarmo
+> 1.10.20, and simulated MQTT. Not yet confirmed on a physical keypad.
 
 ## Features
 
@@ -16,7 +16,7 @@ code is needed. The keypad sends requests and shows the result.
 - An answer to every request: accepted, wrong code, not ready (for example, a
   door is open) or already disarmed
 - Entry and exit countdown, with optional beeps
-- Your own action for the SOS button, and for when Alarmo refuses to arm
+- Your own action for the SOS button, and for when open sensors prevent arming
 - Duress code that runs a silent action while the keypad behaves as usual
 - Three special codes that run your own actions
 - Choice of Alarmo mode for each arm button
@@ -25,8 +25,9 @@ code is needed. The keypad sends requests and shows the result.
 
 ## Requirements
 
-- Home Assistant 2024.10 or newer, with the MQTT integration
-- Alarmo 1.9.2 or newer
+- Home Assistant 2025.5 or newer, with the MQTT integration
+- Alarmo 1.10.9 or newer. For the master panel of several areas, 1.10.20 or
+  newer, because older versions do not always answer the keypad, or answer twice.
 - The keypad paired with Zigbee2MQTT (this blueprint does not work with ZHA)
 
 ## Installation
@@ -53,7 +54,7 @@ Only the first two are required.
 | Keypad friendly name | | The keypad's name in Zigbee2MQTT |
 | Alarmo panel | | The Alarmo entity to control |
 | SOS button action | none | Runs when the SOS button is pressed |
-| Arming refused action | none | Runs when Alarmo refuses to arm, but not for a wrong code |
+| Arming refused action | none | Runs when open sensors stop Alarmo from arming |
 | Duress code | off | See [Duress code](#duress-code) |
 | Arm buttons | Home, Night, Away | The Alarmo mode for each button; it must be enabled in Alarmo |
 | Keypad sounds | on | Sound during exit delay, entry delay and alarm |
@@ -96,17 +97,44 @@ should also arm or disarm.
 Create one automation for each keypad, and give each a different **Keypad
 number**. Set the arming refused action in only one of them.
 
+### Several areas
+
+You can select one area, or Alarmo's master panel to control all of them. While
+the master shows "disarmed", the keypad cannot disarm an area that you armed on
+its own from somewhere else.
+
+## Good to know
+
+- **PIN codes in Home Assistant's data:** the code from each keypad request is
+  stored as plain text in the recorder database and in the automation's traces.
+  The special and duress codes are also stored in the automation itself and
+  appear in all of its traces. Protect your backups, and remove codes before you
+  share a trace. To keep codes out of the database, add this to
+  `configuration.yaml`. The Activity page then no longer shows which action
+  caused a change.
+
+  ```yaml
+  recorder:
+    exclude:
+      event_types:
+        - call_service
+  ```
+
+- **No lockout:** neither Alarmo nor this blueprint limits the number of wrong
+  codes. Use long codes if strangers can reach the keypad.
+- **Long delays:** the keypad cannot count down from more than 255 seconds.
+
 ## Troubleshooting
 
 | Problem | Check |
 |---|---|
 | Nothing happens when you press a button | The friendly name and base topic, including upper and lower case |
 | Always "wrong code" | The code belongs to an enabled Alarmo user who may arm or disarm this area |
-| Always "not ready" | Open sensors in Alarmo, and whether that arm mode is enabled |
+| Always "not ready" | Open sensors, whether that arm mode is enabled in Alarmo, and whether Alarmo is loaded |
 | The keypad shows an old status | Zigbee2MQTT is running, and the keypad is within range |
 
-The automation's **Traces** show what happened for each request. They can contain
-PIN codes, so remove those before sharing a trace.
+The automation's **Traces** show what happened for each request. They contain PIN
+codes, so remove those before sharing a trace.
 
 ## Tests
 

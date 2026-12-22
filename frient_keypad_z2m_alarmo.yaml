@@ -11,11 +11,12 @@ blueprint:
     or already disarmed. It also gets the entry/exit countdown.
 
 
-    Requires Alarmo 1.9.2 or newer. Do not enable "Retain" on the keypad in
+    Requires Alarmo 1.10.9 or newer (1.10.20 or newer for the master panel of
+    several areas). Do not enable "Retain" on the keypad in
     Zigbee2MQTT, or an old arm/disarm request could be replayed on restart.
   domain: automation
   homeassistant:
-    min_version: 2024.10.0
+    min_version: 2025.5.0
   input:
     keypad_name:
       name: Keypad friendly name
@@ -41,10 +42,10 @@ blueprint:
     arm_refused_action:
       name: Arming refused action
       description: >
-        Runs when Alarmo refuses to arm (not for wrong codes), also when that
+        Runs when Alarmo refuses to arm because of open sensors, also when that
         happens at the end of the exit delay or from a dashboard. The open
-        sensors are in `trigger.event.data.sensors`, the cause in
-        `trigger.event.data.reason`. With several keypads, set this in only one.
+        sensors are in `trigger.event.data.sensors`. With several keypads, set
+        this in only one.
       default: []
       selector:
         action: {}
@@ -233,9 +234,11 @@ blueprint:
               max: 999
               mode: box
 
-# Parallel, so that a long-running user action can never delay a disarm.
+# Parallel, so that a long-running user action does not delay a disarm. The
+# limit is high because a stuck action keeps its slot, and requests are dropped
+# when there are no slots left.
 mode: parallel
-max: 25
+max: 100
 
 trigger_variables:
   base_topic: !input base_topic
@@ -264,6 +267,8 @@ variables:
   sound_exit: !input sound_exit
   sound_entry: !input sound_entry
   sound_alarm: !input sound_alarm
+  # Position 1-3 is stored in the context id, see "request" below.
+  buttons: [disarm, arm_day_zones, arm_night_zones, arm_all_zones]
   # Alarmo state -> keypad mode. The keypad has no vacation/custom indication,
   # so those are shown as fully armed.
   state_to_keypad:
@@ -281,10 +286,8 @@ variables:
   result_context: >
     {{ trigger.event.data.context_id | default(0, true) | int(0)
        if trigger.id in ['alarmo_success', 'alarmo_failed'] else 0 }}
-  from_this_keypad: "{{ result_context // 1000 == keypad_id | int }}"
-  arm_refused: >
-    {{ trigger.id == 'alarmo_failed' and trigger.event.data.reason != 'invalid_code'
-       and trigger.event.data.command | default('') != 'disarm' }}
+  from_this_keypad: "{{ result_context // 10000 == keypad_id | int }}"
+  arm_refused: "{{ trigger.id == 'alarmo_failed' and trigger.event.data.reason == 'open_sensors' }}"
 
 triggers:
   - trigger: mqtt
@@ -298,6 +301,11 @@ triggers:
     id: panel_state
     entity_id: !input alarm_panel
     to: null
+  # A second sensor can shorten an entry delay that is already running.
+  - trigger: state
+    id: panel_delay
+    entity_id: !input alarm_panel
+    attribute: delay
   - trigger: event
     id: alarmo_success
     event_type: alarmo_command_success
@@ -320,6 +328,10 @@ conditions:
              ['disarm', 'arm_day_zones', 'arm_night_zones', 'arm_all_zones', 'emergency'] }}
       {% elif trigger.id == 'z2m_status' %}
         {{ 'online' in trigger.payload }}
+      {% elif trigger.id == 'panel_delay' %}
+        {{ trigger.from_state is not none and trigger.to_state is not none
+           and trigger.from_state.state == trigger.to_state.state
+           and trigger.to_state.state in ['arming', 'pending'] }}
       {% elif trigger.id in ['alarmo_success', 'alarmo_failed'] %}
         {{ from_this_keypad or arm_refused }}
       {% else %}
@@ -350,46 +362,61 @@ actions:
                 {% set codes = special_codes | map('string') | map('trim') | list %}
                 {% set duress = code != '' and code == duress_code | string | trim %}
                 {% set special = codes.index(code) + 1 if code != '' and code in codes else 0 %}
-                {% set stand_in = duress_alarmo_code | string | trim %}
+                {% set stand_in = duress_alarmo_code | default('', true) | string | trim %}
+                {% set number = p.action_transaction | default(999) | int(999) %}
+                {% set transaction = number if 0 <= number <= 255 else 999 %}
                 {{ {'code': stand_in if duress and stand_in != '' else code,
+                    'action': p.action,
                     'mode': button_modes.get(p.action, 'disarm'),
-                    'transaction': p.action_transaction | default(999) | int(999),
+                    'transaction': transaction,
+                    'context_id': keypad_id | int * 10000 + buttons.index(p.action) * 1000 + transaction,
                     'duress': duress,
                     'special': 0 if duress else special} }}
               state_now: "{{ states(panel) }}"
               alarmo_wanted: >
                 {{ request.special == 0 or special_forwards[request.special - 1] }}
-              # Alarmo stays silent when asked for the mode it is already in.
+              # Alarmo ignores a request for the mode it is already in, without
+              # an answer. While already arming in that mode it would refuse.
               already_armed: >
-                {{ state_now == ('armed_custom_bypass' if request.mode == 'custom'
-                                 else 'armed_' ~ request.mode) }}
+                {{ (state_now == 'arming' or state_now.startswith('armed_'))
+                   and state_attr(panel, 'arm_mode') ==
+                     ('armed_custom_bypass' if request.mode == 'custom' else 'armed_' ~ request.mode) }}
+              # Calling Alarmo while it is not loaded would end this run, and
+              # the duress or special action would be lost.
+              ask_alarmo: >
+                {{ alarmo_wanted and not already_armed and state_now in state_to_keypad }}
           - choose:
-              - conditions: "{{ alarmo_wanted and not already_armed and request.mode == 'disarm' }}"
+              - conditions: "{{ ask_alarmo and request.mode == 'disarm' }}"
                 sequence:
                   - action: alarmo.disarm
                     continue_on_error: true
                     data: >
                       {{ {'entity_id': panel, 'code': request.code,
-                          'context_id': keypad_id | int * 1000 + request.transaction} }}
-              - conditions: "{{ alarmo_wanted and not already_armed }}"
+                          'context_id': request.context_id} }}
+              - conditions: "{{ ask_alarmo }}"
                 sequence:
                   - action: alarmo.arm
                     continue_on_error: true
                     data: >
                       {{ {'entity_id': panel, 'code': request.code, 'mode': request.mode,
-                          'context_id': keypad_id | int * 1000 + request.transaction} }}
-            # Alarmo will not answer, so confirm the unchanged state ourselves.
+                          'context_id': request.context_id} }}
+            # Alarmo will not answer, so answer ourselves: accepted if already
+            # (being) armed in this mode, otherwise the unchanged state.
             default:
               - if: "{{ request.transaction <= 255 }}"
                 then:
                   - action: mqtt.publish
                     continue_on_error: true
                     data: >
-                      {% set mode = state_to_keypad.get(state_now, 'not_ready') %}
+                      {% if alarmo_wanted and already_armed %}
+                        {% set mode = request.action %}
+                      {% elif state_now in ['arming', 'pending', 'triggered'] %}
+                        {% set mode = 'not_ready' %}
+                      {% else %}
+                        {% set mode = state_to_keypad.get(state_now, 'not_ready') %}
+                      {% endif %}
                       {{ {'topic': set_topic, 'payload': {'arm_mode': {
-                            'transaction': request.transaction,
-                            'mode': 'not_ready' if mode in ['exit_delay', 'entry_delay', 'in_alarm'] else mode
-                         }} | to_json} }}
+                            'transaction': request.transaction, 'mode': mode}} | to_json} }}
           - choose:
               - conditions: "{{ request.duress }}"
                 sequence: !input duress_action
@@ -418,11 +445,12 @@ actions:
                 data: >
                   {% set e = trigger.event.data %}
                   {% if trigger.id == 'alarmo_success' %}
-                    {% set mode = 'disarm' if e.action == 'disarm' else
-                       {'home': 'arm_day_zones', 'night': 'arm_night_zones'}.get(e.mode, 'arm_all_zones') %}
+                    {# The keypad expects its own request back, whatever Alarmo mode
+                       is assigned to the button. The real state follows. #}
+                    {% set mode = buttons[result_context // 1000 % 10] %}
                   {% elif e.reason == 'invalid_code' %}
                     {% set mode = 'invalid_code' %}
-                  {% elif e.reason == 'not_allowed' and e.command == 'disarm' %}
+                  {% elif e.reason == 'not_allowed' and e.command == 'disarm' and e.state == 'disarmed' %}
                     {% set mode = 'already_disarmed' %}
                   {% else %}
                     {% set mode = 'not_ready' %}
@@ -438,8 +466,7 @@ actions:
               # for 5 seconds, then the real state again.
               - sequence:
                   - condition: template
-                    value_template: >
-                      {{ result_context == 0 and trigger.event.data.reason == 'open_sensors' }}
+                    value_template: "{{ result_context == 0 }}"
                   - delay:
                       seconds: 1
                   - variables:
@@ -472,6 +499,7 @@ actions:
           - condition: trigger
             id:
               - panel_state
+              - panel_delay
               - z2m_status
         sequence:
           # The keypad expects the answer to its request before the new status.
@@ -492,7 +520,9 @@ actions:
               } %}
               {% if state_now in ['arming', 'pending'] %}
                 {% set total = state_attr(panel, 'delay') | int(0) %}
-                {% set elapsed = (now() - states[panel].last_changed).total_seconds() %}
+                {% set started = trigger.to_state.last_updated if trigger.id == 'panel_delay'
+                   else states[panel].last_changed %}
+                {% set elapsed = (now() - started).total_seconds() %}
                 {% set msg = dict(msg, delay=[[(total - elapsed) | round | int, 0] | max, 255] | min) %}
               {% endif %}
               {{ {'topic': set_topic, 'payload': {'arm_mode': msg} | to_json} }}
