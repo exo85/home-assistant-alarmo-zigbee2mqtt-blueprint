@@ -1,24 +1,28 @@
 """Blueprint tests: real Home Assistant and Alarmo code, simulated MQTT.
 
 They use Alarmo's own test helpers, so run them from an Alarmo checkout
-(https://github.com/nielsfaber/alarmo) with pytest-homeassistant-custom-component
-and paho-mqtt installed:
+(https://github.com/nielsfaber/alarmo) with pytest-homeassistant (Home Assistant
+2026.12 and newer) or pytest-homeassistant-custom-component installed:
 
     ln -s /path/to/this/repo/tests/test_blueprint.py tests/
     PYTHONPATH=. python -m pytest tests/test_blueprint.py
 
 test_master_panel needs Alarmo 1.10.20, and test_entry_delay_shortened needs a
 version with an entry delay per sensor. On recent Home Assistant versions,
-Alarmo's tests/helpers.py may need two changes: `create=True` on the
-start_http_server_and_save_config patch, and config entry version "1.0.0".
+Alarmo's tests/helpers.py may need changes: `create=True` on the
+start_http_server_and_save_config patch, config entry version "1.0.0", and the
+import from pytest_homeassistant. Add `-p no:respx` to pytest on 2026.12.
 
 All codes in this file are made-up test values.
 """
-import asyncio, copy, json, os, shutil
+import asyncio, copy, json, os, shutil, time
 from pathlib import Path
 import pytest
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import async_fire_mqtt_message, async_mock_service
+try:  # Home Assistant 2026.12 and newer
+    from pytest_homeassistant.common import async_fire_mqtt_message, async_mock_service
+except ImportError:
+    from pytest_homeassistant_custom_component.common import async_fire_mqtt_message, async_mock_service
 from tests.factories import AreaFactory, SensorFactory, UserFactory
 from tests.helpers import setup_alarmo_entry, patch_alarmo_integration_dependencies, advance_time, cleanup_timers
 
@@ -34,6 +38,16 @@ class Rig:
         s.mqtt.async_publish.reset_mock(); return out
     async def settle(s):
         await asyncio.sleep(ACK_DELAY); await s.hass.async_block_till_done()
+    async def timeline(s, start, seconds):
+        """Run start() and return (seconds since start, message) for everything sent."""
+        s.sent(); t0 = time.monotonic(); seen = []; calls = s.mqtt.async_publish.call_args_list
+        await start()
+        while time.monotonic() - t0 < seconds:
+            await asyncio.sleep(0.02)
+            for c in calls[len(seen):]: seen.append((time.monotonic() - t0, json.loads(c.args[1])["arm_mode"]))
+        return seen
+    async def fire(s, btn, code="", t=7):
+        async_fire_mqtt_message(s.hass, "zigbee2mqtt/Keypad", json.dumps({"action": SA[btn], "action_code": code, "action_transaction": t}))
     async def press(s, btn, code="", t=7, **kw):
         s.sent()
         async_fire_mqtt_message(s.hass, "zigbee2mqtt/Keypad", json.dumps({"action": SA[btn], "action_code": code, "action_zone": 23, "action_transaction": t, "battery": 90, **kw}))
@@ -47,8 +61,10 @@ class Rig:
 @pytest.fixture
 async def make(hass, mqtt_mock, enable_custom_integrations):
     cms = []
-    async def _make(bp=NEW, inputs=None, exit_time=0, sensor=None, exit_ok=False, code_arm=True, codes=("1234",), extra=(), panel=P, areas=1, load=True, second_door=None):
+    async def _make(bp=NEW, inputs=None, exit_time=0, sensor=None, exit_ok=False, code_arm=True, codes=("1234",), extra=(), panel=P, areas=1, load=True, second_door=None, extra_modes=(), area_kw=None):
         area = AreaFactory.create_area(modes=["armed_away", "armed_home", "armed_night"], armed_away_exit_time=exit_time, armed_night_enabled=True, code_arm_required=code_arm, armed_away_entry_time=30)
+        for m in extra_modes: area["modes"][m] = {"enabled": True, "exit_time": 0, "entry_time": 0, "trigger_time": 120}
+        area.update(area_kw or {})
         sensors = []
         if sensor:
             hass.states.async_set("binary_sensor.door", sensor)
@@ -278,3 +294,71 @@ async def test_stuck_actions_do_not_block_disarm(make, hass):
         await asyncio.sleep(1.5); assert r.state() == "disarmed" and r.sent()[0][1] == {"transaction": 9, "mode": "disarm"}
     finally:
         await hass.services.async_call("automation", "turn_off", {"entity_id": "automation.a"}, blocking=True)
+
+# ---- found in second review ----
+async def test_status_follows_answer_after_half_a_second(make):
+    r = await make(); (t1, m1), (t2, m2) = await r.timeline(lambda: r.fire("away", "1234"), 1.5)
+    assert "transaction" in m1 and "transaction" not in m2 and 0.4 < t2 - t1 < 0.8, (t1, t2)
+
+async def test_quick_change_sends_only_the_current_status(make):
+    r = await make()
+    async def go(): await r.fire("away", "1234", 1); await asyncio.sleep(0.2); await r.fire("disarm", "1234", 2)
+    m = [x for _, x in await r.timeline(go, 1.8)]; assert r.state() == "disarmed"
+    assert m == [{"transaction": 1, "mode": "arm_all_zones"}, {"transaction": 2, "mode": "disarm"}, {"mode": "disarm", "audiblenotif": 1}]
+
+async def test_resync_waits_for_zigbee2mqtt(make, hass):
+    r = await make()
+    async def online(): async_fire_mqtt_message(hass, "zigbee2mqtt/bridge/state", '{"state":"online"}')
+    m = await r.timeline(online, 11.5); assert len(m) == 1 and 9.5 < m[0][0] < 11 and m[0][1]["mode"] == "disarm", m
+
+async def test_long_exit_delay_is_capped(make):
+    r = await make(exit_time=400); m = await r.press("away", "1234"); assert m[1]["mode"] == "exit_delay" and m[1]["delay"] == 255
+
+async def test_silent_entry_and_alarm(make, hass):
+    r = await make(sensor="off", inputs={"sound_entry": False, "sound_alarm": False}); await r.press("away", "1234")
+    hass.states.async_set("binary_sensor.door", "on"); await hass.async_block_till_done(); await r.settle()
+    m = r.sent()[-1][1]; assert (m["mode"], m["audiblenotif"]) == ("entry_delay", 0)
+    await advance_time(hass, 31); await r.settle(); assert r.sent()[-1][1] == {"mode": "in_alarm", "audiblenotif": 0}
+
+@pytest.mark.parametrize("mode,state", [("custom", "armed_custom_bypass"), ("vacation", "armed_vacation")])
+async def test_custom_and_vacation(make, mode, state):
+    r = await make(extra_modes=[state], inputs={"night_mode": mode})
+    assert await r.press("night", "1234") == [{"transaction": 7, "mode": "arm_night_zones"}, {"mode": "arm_all_zones", "audiblenotif": 1}]
+    assert r.state() == state and await r.press("night", "1234") == [{"transaction": 7, "mode": "arm_night_zones"}]
+
+async def test_broker_offline(make, hass):
+    from homeassistant.exceptions import HomeAssistantError
+    one, refused = async_mock_service(hass, "test", "one"), async_mock_service(hass, "test", "refused")
+    r = await make(sensor="on", inputs={"special_code_1": "7777", "special_action_1": [{"action": "test.one"}], "arm_refused_action": [{"action": "test.refused"}]})
+    r.mqtt.async_publish.side_effect = HomeAssistantError("offline")
+    await r.press("away", "7777"); await r.press("away", "1234"); r.mqtt.async_publish.side_effect = None
+    assert (len(one), len(refused)) == (1, 1)
+
+@pytest.mark.parametrize("panel,areas", [(P, 1), ("alarm_control_panel.master", 2)])
+async def test_force_arm_after_refusal(make, hass, panel, areas):
+    force = [{"action": "alarmo.arm", "data": {"entity_id": panel, "code": "1234", "mode": "away", "force": True}}]
+    r = await make(sensor="on", panel=panel, areas=areas, inputs={"arm_refused_action": force})
+    async def go(): await hass.services.async_call("alarmo", "arm", {"entity_id": panel, "code": "1234", "mode": "away"}, blocking=True)
+    m = [x["mode"] for _, x in await r.timeline(go, 3)]; assert r.state(panel) == "armed_away" and m == ["arm_all_zones"], m
+
+async def test_refused_exit_on_master(make, hass):
+    r = await make(exit_time=60, sensor="off", exit_ok=True, panel="alarm_control_panel.master", areas=2)
+    await r.press("away", "1234"); assert r.state("alarm_control_panel.master") == "arming"
+    async def go(): hass.states.async_set("binary_sensor.door", "on"); await asyncio.sleep(0.2); await advance_time(hass, 61)
+    m = [x["mode"] for _, x in await r.timeline(go, 9)]
+    assert r.state("alarm_control_panel.master") == "disarmed" and m == ["disarm", "not_ready", "disarm"], m
+
+async def test_refused_mode_switch_keeps_showing_the_armed_mode(make, hass):
+    r = await make(sensor="on"); await r.press("day", "1234"); assert r.state() == "armed_home"
+    async def go(): await hass.services.async_call("alarmo", "arm", {"entity_id": P, "code": "1234", "mode": "away"}, blocking=True)
+    m = [x["mode"] for _, x in await r.timeline(go, 7)]; assert r.state() == "armed_home" and m == ["not_ready", "arm_day_zones"], m
+
+async def test_stray_spaces_and_slash(make):
+    r = await make(inputs={"keypad_name": " Keypad ", "base_topic": "zigbee2mqtt/ "})
+    async_fire_mqtt_message(r.hass, "zigbee2mqtt/Keypad", json.dumps({"action": "arm_all_zones", "action_code": "1234", "action_transaction": 7}))
+    await r.hass.async_block_till_done(); await r.settle(); assert r.state() == "armed_away" and {t for t, _ in r.sent()} == {"zigbee2mqtt/Keypad/set"}
+
+async def test_alarmo_without_code_requirement(make):
+    """Alarmo's default: any code or none is accepted. The README warns about this."""
+    r = await make(area_kw={"code_arm_required": False, "code_disarm_required": False, "code_mode_change_required": False})
+    await r.press("away", ""); await r.press("disarm", "9999"); assert r.state() == "disarmed"

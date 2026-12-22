@@ -4,10 +4,13 @@ A Home Assistant automation blueprint that connects a Frient KEPZB-110 keypad
 (listed in Zigbee2MQTT as Develco KEYZB-110) to
 [Alarmo](https://github.com/nielsfaber/alarmo).
 
-Alarmo stays in charge: it checks every PIN and RFID tag, and decides whether a
-code is needed. The keypad sends requests and shows the result.
+Alarmo stays in charge: it decides whether a code is needed, and checks it. The
+keypad sends requests and shows the result.
 
-> **Status:** tested with the real code of Home Assistant 2026.10.4 and Alarmo
+> **Warning:** by default, Alarmo does not require a code. Until you turn that on
+> (step 4 below), **any code, or no code at all, disarms the alarm**.
+
+> **Status:** tested with the real code of Home Assistant 2026.12.3 and Alarmo
 > 1.10.20, and simulated MQTT. Not yet confirmed on a physical keypad.
 
 ## Features
@@ -27,20 +30,28 @@ code is needed. The keypad sends requests and shows the result.
 
 - Home Assistant 2025.5 or newer, with the MQTT integration
 - Alarmo 1.10.9 or newer. For the master panel of several areas, 1.10.20 or
-  newer, because older versions do not always answer the keypad, or answer twice.
-- The keypad paired with Zigbee2MQTT (this blueprint does not work with ZHA)
+  newer (which needs Home Assistant 2026.5), because older versions do not always
+  answer the keypad, or answer twice.
+- Zigbee2MQTT 2.11 or newer, with the keypad paired. From 2.7 everything works
+  except the sound settings. This blueprint does not work with ZHA.
 
 ## Installation
 
 1. Copy `frient_keypad_z2m_alarmo.yaml` to `config/blueprints/automation/` in
    Home Assistant. You can put it in a subfolder.
-2. Reload automations under **Developer tools > YAML**, or restart Home Assistant.
+2. Reload automations under **Settings > Tools > YAML** (**Developer tools > YAML**
+   in older versions), or restart Home Assistant.
 3. In Alarmo, add a user for each PIN or RFID tag. Codes need at least 4
    characters. To find a tag's code, scan it and copy the `action_code` that
    Zigbee2MQTT publishes, including the `+`.
-4. Create an automation from the blueprint. Enter the keypad's friendly name
+4. In Alarmo's **Codes** tab, turn on **Require code for disarming** and **Require
+   code for switching mode**. Without the second one, anyone can change Away to
+   Home without a code. **Require code for arming** is your choice.
+5. Create an automation from the blueprint. Enter the keypad's friendly name
    exactly as Zigbee2MQTT shows it, and select your Alarmo panel.
-5. Turn off any other automation that controls the same keypad.
+6. Turn off any other automation that controls the same keypad.
+7. Arm the alarm, then try to disarm it with a wrong code and with no code. The
+   keypad must refuse both.
 
 > **Warning:** keep **Retain** off for the keypad in Zigbee2MQTT. Otherwise an
 > old arm or disarm request could be replayed after a restart.
@@ -62,7 +73,7 @@ Only the first two are required.
 | Zigbee2MQTT base topic | `zigbee2mqtt` | Change it only if you changed it in Zigbee2MQTT |
 | Keypad number | 1 | See [Several keypads](#several-keypads) |
 
-To arm without a code, turn off the code requirement for arming in Alarmo.
+To arm without a code, leave **Require code for arming** off in Alarmo.
 
 The keypad has no display for vacation or custom bypass, so it shows both as
 fully armed.
@@ -99,27 +110,49 @@ number**. Set the arming refused action in only one of them.
 
 ### Several areas
 
-You can select one area, or Alarmo's master panel to control all of them. While
-the master shows "disarmed", the keypad cannot disarm an area that you armed on
-its own from somewhere else.
+You can select one area, or Alarmo's master panel to control all of them. The
+master only changes when all areas agree, so take care after you arm or disarm a
+single area from somewhere else:
+
+- **One area disarmed on its own:** the keypad still shows "armed", and arming
+  again in the same mode is accepted but changes nothing. Disarm, then arm again
+  to protect that area.
+- **One area armed on its own:** the keypad still shows "disarmed" and cannot
+  disarm that area.
 
 ## Good to know
 
-- **PIN codes in Home Assistant's data:** the code from each keypad request is
-  stored as plain text in the recorder database and in the automation's traces.
-  The special and duress codes are also stored in the automation itself and
-  appear in all of its traces. Protect your backups, and remove codes before you
-  share a trace. To keep codes out of the database, add this to
-  `configuration.yaml`. The Activity page then no longer shows which action
-  caused a change.
+- **PIN codes in plain text:** Alarmo stores codes securely, but the keypad's
+  codes also end up in other places. This can reveal that someone used the duress
+  code.
+  - **Action code entity:** Zigbee2MQTT gives the keypad an *Action code* entity
+    that shows the last code to every Home Assistant user, and in the history.
+    Disable it on the keypad's device page. The blueprint does not need it.
+  - **Database:** each request to Alarmo is stored with its code. To prevent that,
+    add this to `configuration.yaml`. The Activity page then no longer shows which
+    action caused a change.
 
-  ```yaml
-  recorder:
-    exclude:
-      event_types:
-        - call_service
-  ```
+    ```yaml
+    recorder:
+      exclude:
+        event_types:
+          - call_service
+    ```
 
+    Codes that are already stored stay there until they are purged, after 10 days
+    by default.
+  - **Zigbee2MQTT log:** it contains every keypad message. To prevent that, add
+    this to the Zigbee2MQTT configuration:
+
+    ```yaml
+    advanced:
+      log_namespaced_levels:
+        z2m:mqtt: warning
+    ```
+
+  - **Automation and traces:** the special and duress codes are stored in the
+    automation, and all codes appear in its traces. Administrators can read them,
+    and so can an AI assistant with administrator access. Protect your backups.
 - **No lockout:** neither Alarmo nor this blueprint limits the number of wrong
   codes. Use long codes if strangers can reach the keypad.
 - **Long delays:** the keypad cannot count down from more than 255 seconds.
@@ -129,12 +162,14 @@ its own from somewhere else.
 | Problem | Check |
 |---|---|
 | Nothing happens when you press a button | The friendly name and base topic, including upper and lower case |
+| Any code disarms the alarm | **Require code for disarming** in Alarmo's Codes tab |
 | Always "wrong code" | The code belongs to an enabled Alarmo user who may arm or disarm this area |
 | Always "not ready" | Open sensors, whether that arm mode is enabled in Alarmo, and whether Alarmo is loaded |
-| The keypad shows an old status | Zigbee2MQTT is running, and the keypad is within range |
+| The keypad shows an old status | Zigbee2MQTT is running, and the keypad is within range. After a restart, the status is sent about 10 seconds later. |
 
-The automation's **Traces** show what happened for each request. They contain PIN
-codes, so remove those before sharing a trace.
+The automation's **Traces** show what happened, but only for the last 5 runs, and
+one request uses several. Open them right after you press a button. They contain
+PIN codes, so remove those before sharing a trace.
 
 ## Tests
 

@@ -11,8 +11,13 @@ blueprint:
     or already disarmed. It also gets the entry/exit countdown.
 
 
-    Requires Alarmo 1.10.9 or newer (1.10.20 or newer for the master panel of
-    several areas). Do not enable "Retain" on the keypad in
+    **Important:** Alarmo does not require a code by default, and then any code,
+    or none, disarms the alarm. Turn on "Require code for disarming" and
+    "Require code for switching mode" in Alarmo's Codes tab.
+
+
+    Requires Zigbee2MQTT 2.11 and Alarmo 1.10.9, or newer (Alarmo 1.10.20 for
+    the master panel of several areas). Do not enable "Retain" on the keypad in
     Zigbee2MQTT, or an old arm/disarm request could be replayed on restart.
   domain: automation
   homeassistant:
@@ -249,7 +254,7 @@ variables:
   keypad_name: !input keypad_name
   panel: !input alarm_panel
   keypad_id: !input keypad_id
-  set_topic: "{{ base_topic }}/{{ keypad_name }}/set"
+  set_topic: "{{ base_topic | trim | trim('/') }}/{{ keypad_name | trim }}/set"
   button_modes:
     arm_day_zones: !input day_mode
     arm_night_zones: !input night_mode
@@ -292,11 +297,11 @@ variables:
 triggers:
   - trigger: mqtt
     id: keypad
-    topic: "{{ base_topic }}/{{ keypad_name }}"
+    topic: "{{ base_topic | trim | trim('/') }}/{{ keypad_name | trim }}"
   # Retained by Zigbee2MQTT, so this also fires when Home Assistant starts.
   - trigger: mqtt
     id: z2m_status
-    topic: "{{ base_topic }}/bridge/state"
+    topic: "{{ base_topic | trim | trim('/') }}/bridge/state"
   - trigger: state
     id: panel_state
     entity_id: !input alarm_panel
@@ -459,6 +464,8 @@ actions:
                         'transaction': transaction, 'mode': mode}} | to_json} }}
           - condition: template
             value_template: "{{ arm_refused }}"
+          - variables:
+              changed_at_refusal: "{{ states[panel].last_changed | string }}"
           - parallel:
               - sequence: !input arm_refused_action
               # Refused without a pending keypad request, typically because a
@@ -472,10 +479,12 @@ actions:
                   - variables:
                       state_before: "{{ states(panel) }}"
                       changed_before: "{{ states[panel].last_changed | string }}"
+                  # Not if the alarm was armed after all, for example because
+                  # the user's action above arms it with force.
                   - condition: template
                     value_template: >
-                      {{ state_before in state_to_keypad
-                         and state_before not in ['arming', 'pending', 'triggered'] }}
+                      {{ state_before == 'disarmed'
+                         or (state_before.startswith('armed_') and changed_before == changed_at_refusal) }}
                   - action: mqtt.publish
                     continue_on_error: true
                     data: >
@@ -503,8 +512,9 @@ actions:
               - z2m_status
         sequence:
           # The keypad expects the answer to its request before the new status.
+          # Zigbee2MQTT reports "online" some time before it accepts commands.
           - delay:
-              milliseconds: 500
+              milliseconds: "{{ 10000 if trigger.id == 'z2m_status' else 500 }}"
           - variables:
               state_now: "{{ states(panel) }}"
           - condition: template
