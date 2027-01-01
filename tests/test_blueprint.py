@@ -417,3 +417,9 @@ async def test_warning_about_stuck_actions(stuck_rig, hass):
     for i in range(10): await r.fire("away", "6666")
     await asyncio.sleep(0.5); n = notifications(hass); assert len(n) == 1
     assert "duress" not in (n[0]["title"] + n[0]["message"]).lower()   # must not give the duress code away
+
+    # Ending the stuck runs and handling another normal request clears the warning.
+    await hass.services.async_call("automation", "turn_off", {"entity_id": "automation.a"}, blocking=True)
+    await hass.services.async_call("automation", "turn_on", {"entity_id": "automation.a"}, blocking=True)
+    await r.press("disarm", "1234")
+    assert notifications(hass) == []
