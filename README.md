@@ -116,7 +116,8 @@ parallel runs is reserved for arming, disarming and the answers to the keypad:
 - SOS and duress actions start while fewer than 60 runs are active, so they still
   work when the actions above are stuck.
 - If an action starts while 10 or more earlier runs are active, Home Assistant
-  shows a notification.
+  shows a notification. It is cleared on the next accepted trigger after the
+  number of active runs drops below 10.
 
 ### Duress code
 
