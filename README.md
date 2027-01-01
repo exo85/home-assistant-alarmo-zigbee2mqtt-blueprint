@@ -7,8 +7,11 @@ A Home Assistant automation blueprint that connects a Frient KEPZB-110 keypad
 Alarmo stays in charge: it decides whether a code is needed, and checks it. The
 keypad sends requests and shows the result.
 
+[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.][import-badge]][import-link]
+
 > **Warning:** by default, Alarmo does not require a code. Until you turn that on
-> (step 4 below), **any code, or no code at all, disarms the alarm**.
+> in step 3 of the [installation](#installation), **any code, or no code at all,
+> disarms the alarm**.
 
 > **Status:** tested with the real code of Home Assistant 2026.12.3 and Alarmo
 > 1.10.20, and simulated MQTT. Not yet confirmed on a physical keypad.
@@ -37,21 +40,28 @@ keypad sends requests and shows the result.
 
 ## Installation
 
-1. Copy `frient_keypad_z2m_alarmo.yaml` to `config/blueprints/automation/` in
-   Home Assistant. You can put it in a subfolder.
-2. Reload automations under **Settings > Tools > YAML** (**Developer tools > YAML**
-   in older versions), or restart Home Assistant.
-3. In Alarmo, add a user for each PIN or RFID tag. Codes need at least 4
+1. Import the blueprint with this button:
+
+   [![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.][import-badge]][import-link]
+
+   You can also copy `frient_keypad_z2m_alarmo.yaml` to
+   `config/blueprints/automation/` yourself. Then reload automations under
+   **Settings > Tools > YAML** (**Developer tools > YAML** in older versions).
+2. In Alarmo, add a user for each PIN or RFID tag. Codes need at least 4
    characters. To find a tag's code, scan it and copy the `action_code` that
    Zigbee2MQTT publishes, including the `+`.
-4. In Alarmo's **Codes** tab, turn on **Require code for disarming** and **Require
+3. In Alarmo's **Codes** tab, turn on **Require code for disarming** and **Require
    code for switching mode**. Without the second one, anyone can change Away to
    Home without a code. **Require code for arming** is your choice.
-5. Create an automation from the blueprint. Enter the keypad's friendly name
-   exactly as Zigbee2MQTT shows it, and select your Alarmo panel.
-6. Turn off any other automation that controls the same keypad.
-7. Arm the alarm, then try to disarm it with a wrong code and with no code. The
+4. Under **Settings > Automations & scenes > Blueprints**, create an automation
+   from the blueprint. Enter the keypad's friendly name exactly as Zigbee2MQTT
+   shows it, and select your Alarmo panel.
+5. Turn off any other automation that controls the same keypad.
+6. Arm the alarm, then try to disarm it with a wrong code and with no code. The
    keypad must refuse both.
+
+To update later, select **Re-import blueprint** in the blueprint's menu. If you
+copied the file yourself, replace it and reload automations.
 
 > **Warning:** keep **Retain** off for the keypad in Zigbee2MQTT. Otherwise an
 > old arm or disarm request could be replayed after a restart.
@@ -183,3 +193,6 @@ Written from scratch, with ideas from
 [Bygood91/frient_keypad_alarmo](https://github.com/Bygood91/frient_keypad_alarmo)
 and
 [lucasem75/frient-kepzb110-alarmo](https://github.com/lucasem75/frient-kepzb110-alarmo).
+
+[import-badge]: https://my.home-assistant.io/badges/blueprint_import.svg
+[import-link]: https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fexo85%2Fhome-assistant-alarmo-zigbee2mqtt-blueprint%2Fblob%2Fmain%2Ffrient_keypad_z2m_alarmo.yaml
