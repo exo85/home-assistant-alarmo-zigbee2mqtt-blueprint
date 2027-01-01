@@ -357,6 +357,14 @@ conditions:
       {% endif %}
 
 actions:
+  # Remove the warning on the next accepted trigger after the run count
+  # has recovered. Dismissal is best-effort: this must never block the keypad.
+  - if: "{{ active_runs < run_limits.warning }}"
+    then:
+      - action: persistent_notification.dismiss
+        continue_on_error: true
+        data:
+          notification_id: "frient_keypad_{{ keypad_id | int }}_unfinished_actions"
   - choose:
       # ----------------------------------------------------------------------
       # SOS button
