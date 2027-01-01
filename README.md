@@ -13,7 +13,7 @@ keypad sends requests and shows the result.
 > in step 3 of the [installation](#installation), **any code, or no code at all,
 > disarms the alarm**.
 
-> **Status:** tested with the real code of Home Assistant 2026.12.3 and Alarmo
+> **Status:** tested with the real code of Home Assistant 2026.12.4 and Alarmo
 > 1.10.20, and simulated MQTT. Not yet confirmed on a physical keypad.
 
 ## Features
@@ -28,13 +28,13 @@ keypad sends requests and shows the result.
 - Choice of Alarmo mode for each arm button
 - Alarm status sent to the keypad again after a restart
 - Support for several keypads
+- A slow or stuck action never blocks disarming
 
 ## Requirements
 
-- Home Assistant 2025.5 or newer, with the MQTT integration
+- Home Assistant 2026.12 or newer, with the MQTT integration
 - Alarmo 1.10.9 or newer. For the master panel of several areas, 1.10.20 or
-  newer (which needs Home Assistant 2026.5), because older versions do not always
-  answer the keypad, or answer twice.
+  newer, because older versions do not always answer the keypad, or answer twice.
 - Zigbee2MQTT 2.11 or newer, with the keypad paired. From 2.7 everything works
   except the sound settings. This blueprint does not work with ZHA.
 
@@ -46,7 +46,7 @@ keypad sends requests and shows the result.
 
    You can also copy `frient_keypad_z2m_alarmo.yaml` to
    `config/blueprints/automation/` yourself. Then reload automations under
-   **Settings > Tools > YAML** (**Developer tools > YAML** in older versions).
+   **Settings > Tools > YAML**.
 2. In Alarmo, add a user for each PIN or RFID tag. Codes need at least 4
    characters. To find a tag's code, scan it and copy the `action_code` that
    Zigbee2MQTT publishes, including the `+`.
@@ -95,6 +95,28 @@ The open sensors are available in the action, for example in a notification:
 ```yaml
 message: "Could not arm. Open: {{ trigger.event.data.sensors | default([]) | join(', ') }}"
 ```
+
+### Long actions
+
+An action may take a while, but it must end at some point. Give every wait a
+timeout, for example when a notification waits for an answer:
+
+```yaml
+- wait_for_trigger:
+    - trigger: event
+      event_type: mobile_app_notification_action
+  timeout: "00:10:00"
+```
+
+Unfinished actions cannot block the keypad, because part of the automation's 100
+parallel runs is reserved for arming, disarming and the answers to the keypad:
+
+- Special code and arming refused actions start only while fewer than 30 runs are
+  active.
+- SOS and duress actions start while fewer than 60 runs are active, so they still
+  work when the actions above are stuck.
+- If an action starts while 10 or more earlier runs are active, Home Assistant
+  shows a notification.
 
 ### Duress code
 
@@ -165,6 +187,9 @@ single area from somewhere else:
     and so can an AI assistant with administrator access. Protect your backups.
 - **No lockout:** neither Alarmo nor this blueprint limits the number of wrong
   codes. Use long codes if strangers can reach the keypad.
+- **MQTT access:** anyone who can read your MQTT messages sees the codes. Anyone
+  who can send them can imitate the keypad, or flood it so that real requests are
+  dropped. Protect the broker with a password.
 - **Long delays:** the keypad cannot count down from more than 255 seconds.
 
 ## Troubleshooting

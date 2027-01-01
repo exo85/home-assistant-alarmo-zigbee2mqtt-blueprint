@@ -21,7 +21,7 @@ blueprint:
     Zigbee2MQTT, or an old arm/disarm request could be replayed on restart.
   domain: automation
   homeassistant:
-    min_version: 2025.5.0
+    min_version: 2026.12.0
   input:
     keypad_name:
       name: Keypad friendly name
@@ -239,9 +239,12 @@ blueprint:
               max: 999
               mode: box
 
-# Parallel, so that a long-running user action does not delay a disarm. The
-# limit is high because a stuck action keeps its slot, and requests are dropped
-# when there are no slots left.
+# Parallel, so that a long-running user action does not delay a disarm.
+#
+# Home Assistant drops new runs when `max` is reached, and a user action that
+# never ends keeps its run. Therefore everything except keypad requests, their
+# answers and the alarm status may only start while fewer runs than its limit
+# (see run_limits) are active. The rest of the runs stays free for disarming.
 mode: parallel
 max: 100
 
@@ -272,6 +275,14 @@ variables:
   sound_exit: !input sound_exit
   sound_entry: !input sound_entry
   sound_alarm: !input sound_alarm
+  # Active runs when this one started, without this one. Not the current count:
+  # in a burst every run would see all the others, and none would go ahead.
+  active_runs: "{{ this.attributes.current | default(0) | int(0) }}"
+  run_limits:
+    warning: 10  # tell the user that actions are not finishing
+    action: 30  # special codes, arming refused
+    emergency: 60  # SOS, duress: still start when the actions above are stuck
+    resync: 70  # status after a Zigbee2MQTT restart
   # Position 1-3 is stored in the context id, see "request" below.
   buttons: [disarm, arm_day_zones, arm_night_zones, arm_all_zones]
   # Alarmo state -> keypad mode. The keypad has no vacation/custom indication,
@@ -332,13 +343,15 @@ conditions:
            and trigger.payload_json.action | default('', true) in
              ['disarm', 'arm_day_zones', 'arm_night_zones', 'arm_all_zones', 'emergency'] }}
       {% elif trigger.id == 'z2m_status' %}
-        {{ 'online' in trigger.payload }}
+        {{ 'online' in trigger.payload
+           and active_runs < run_limits.resync }}
       {% elif trigger.id == 'panel_delay' %}
         {{ trigger.from_state is not none and trigger.to_state is not none
            and trigger.from_state.state == trigger.to_state.state
            and trigger.to_state.state in ['arming', 'pending'] }}
       {% elif trigger.id in ['alarmo_success', 'alarmo_failed'] %}
-        {{ from_this_keypad or arm_refused }}
+        {{ from_this_keypad
+           or (arm_refused and active_runs < run_limits.action) }}
       {% else %}
         true
       {% endif %}
@@ -349,7 +362,28 @@ actions:
       # SOS button
       # ----------------------------------------------------------------------
       - conditions: "{{ trigger.id == 'keypad' and trigger.payload_json.action == 'emergency' }}"
-        sequence: !input emergency_action
+        sequence:
+          # Used before every user action. Keep the text neutral: it must not
+          # give away that there is a duress code.
+          - &warn_about_unfinished_actions
+            if: "{{ active_runs >= run_limits.warning }}"
+            then:
+              - action: persistent_notification.create
+                continue_on_error: true
+                data:
+                  notification_id: "frient_keypad_{{ keypad_id | int }}_unfinished_actions"
+                  title: Keypad actions are not finishing
+                  message: >
+                    {{ active_runs }} earlier runs of the automation
+                    "{{ this.attributes.friendly_name | default(this.entity_id) }}" are still
+                    active. One of its actions probably waits for something that never
+                    happens. Open the automation's traces to find it, and give every wait
+                    a timeout. Arming and disarming still work, but new actions are not
+                    started while too many are unfinished. Saving the automation ends all
+                    of them.
+          - choose:
+              - conditions: "{{ active_runs < run_limits.emergency }}"
+                sequence: !input emergency_action
 
       # ----------------------------------------------------------------------
       # Keypad request -> special action and/or Alarmo
@@ -422,6 +456,13 @@ actions:
                       {% endif %}
                       {{ {'topic': set_topic, 'payload': {'arm_mode': {
                             'transaction': request.transaction, 'mode': mode}} | to_json} }}
+          - condition: template
+            value_template: "{{ request.duress or request.special > 0 }}"
+          - *warn_about_unfinished_actions
+          - condition: template
+            value_template: >
+              {{ active_runs
+                 < (run_limits.emergency if request.duress else run_limits.action) }}
           - choose:
               - conditions: "{{ request.duress }}"
                 sequence: !input duress_action
@@ -467,13 +508,19 @@ actions:
           - variables:
               changed_at_refusal: "{{ states[panel].last_changed | string }}"
           - parallel:
-              - sequence: !input arm_refused_action
+              - sequence:
+                  - *warn_about_unfinished_actions
+                  - choose:
+                      - conditions: "{{ active_runs < run_limits.action }}"
+                        sequence: !input arm_refused_action
               # Refused without a pending keypad request, typically because a
               # door was still open when the exit delay ended: show "not ready"
-              # for 5 seconds, then the real state again.
+              # for 5 seconds, then the real state again. Not for a flood of them.
               - sequence:
                   - condition: template
-                    value_template: "{{ result_context == 0 }}"
+                    value_template: >
+                      {{ result_context == 0
+                         and active_runs < run_limits.warning }}
                   - delay:
                       seconds: 1
                   - variables:

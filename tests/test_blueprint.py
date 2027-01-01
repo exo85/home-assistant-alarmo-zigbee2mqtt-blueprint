@@ -284,17 +284,6 @@ async def test_odd_transaction(make, t):
     r = await make(); m = await r.press("away", "1234", t)
     assert r.state() == "armed_away" and m == [{"mode": "arm_all_zones", "audiblenotif": 1}]
 
-async def test_stuck_actions_do_not_block_disarm(make, hass):
-    stuck = [{"wait_for_trigger": [{"trigger": "event", "event_type": "never"}]}]
-    r = await make(inputs={"emergency_action": stuck}); await r.press("away", "1234")
-    try:
-        for i in range(40): async_fire_mqtt_message(hass, "zigbee2mqtt/Keypad", '{"action":"emergency"}')
-        await asyncio.sleep(1); r.sent()
-        async_fire_mqtt_message(hass, "zigbee2mqtt/Keypad", json.dumps({"action": "disarm", "action_code": "1234", "action_transaction": 9}))
-        await asyncio.sleep(1.5); assert r.state() == "disarmed" and r.sent()[0][1] == {"transaction": 9, "mode": "disarm"}
-    finally:
-        await hass.services.async_call("automation", "turn_off", {"entity_id": "automation.a"}, blocking=True)
-
 # ---- found in second review ----
 async def test_status_follows_answer_after_half_a_second(make):
     r = await make(); (t1, m1), (t2, m2) = await r.timeline(lambda: r.fire("away", "1234"), 1.5)
@@ -362,3 +351,69 @@ async def test_alarmo_without_code_requirement(make):
     """Alarmo's default: any code or none is accepted. The README warns about this."""
     r = await make(area_kw={"code_arm_required": False, "code_disarm_required": False, "code_mode_change_required": False})
     await r.press("away", ""); await r.press("disarm", "9999"); assert r.state() == "disarmed"
+
+# ---- run limits: user actions and floods must never block disarming ----
+STUCK = [{"action": "test.started"}, {"wait_for_trigger": [{"trigger": "event", "event_type": "never"}]}]
+MANY = 130  # more than the automation's maximum number of runs
+
+@pytest.fixture
+async def stuck_rig(make, hass):
+    """A rig whose stuck runs are ended afterwards, so that the test can finish."""
+    async def _make(**kw):
+        assert await async_setup_component(hass, "persistent_notification", {})  # always loaded in Home Assistant
+        r = await make(**kw); await r.press("away", "1234"); assert r.state() == "armed_away"; return r
+    yield _make
+    await hass.services.async_call("automation", "turn_off", {"entity_id": "automation.a"}, blocking=True)
+
+async def assert_disarm_works(r):
+    r.sent(); await r.fire("disarm", "1234", 9); await asyncio.sleep(1.5)
+    assert r.state() == "disarmed"
+    assert [m for _, m in r.sent()] == [{"transaction": 9, "mode": "disarm"}, {"mode": "disarm", "audiblenotif": 1}]
+
+def refuse(hass):
+    hass.bus.async_fire("alarmo_failed_to_arm", {"entity_id": P, "area_id": "area_1", "reason": "open_sensors", "command": "arm_away", "sensors": ["binary_sensor.door"], "context_id": None})
+
+@pytest.mark.parametrize("kind", ["sos", "special", "duress", "refused"])
+async def test_stuck_actions_never_block_disarm(stuck_rig, hass, kind):
+    started = async_mock_service(hass, "test", "started")
+    r = await stuck_rig(inputs={"emergency_action": STUCK, "special_code_1": "7777", "special_action_1": STUCK, "duress_code": "6666",
+                                "duress_alarmo_code": "1234", "duress_action": STUCK, "arm_refused_action": STUCK})
+    for i in range(MANY):
+        if kind == "refused": refuse(hass)
+        else: await r.fire(*{"sos": ("sos",), "special": ("away", "7777"), "duress": ("away", "6666")}[kind])
+    await asyncio.sleep(1.5); assert len(started) >= 10
+    await assert_disarm_works(r)
+
+@pytest.mark.parametrize("kind", ["sos", "duress"])
+async def test_stuck_special_actions_do_not_block_emergency_actions(stuck_rig, hass, kind):
+    async_mock_service(hass, "test", "started"); urgent = async_mock_service(hass, "test", "urgent")
+    r = await stuck_rig(inputs={"special_code_1": "7777", "special_action_1": STUCK, "duress_code": "6666", "duress_alarmo_code": "1234",
+                                "duress_action": [{"action": "test.urgent"}], "emergency_action": [{"action": "test.urgent"}]})
+    for i in range(MANY): await r.fire("away", "7777")
+    await asyncio.sleep(1); await r.fire(*{"sos": ("sos",), "duress": ("disarm", "6666")}[kind]); await asyncio.sleep(1.5)
+    assert len(urgent) == 1
+
+async def test_zigbee2mqtt_status_flood_does_not_block_disarm(stuck_rig, hass):
+    r = await stuck_rig()
+    for i in range(MANY): async_fire_mqtt_message(hass, "zigbee2mqtt/bridge/state", '{"state":"online"}')
+    await assert_disarm_works(r)
+
+async def test_refusal_flood_does_not_block_disarm(stuck_rig, hass):
+    r = await stuck_rig()
+    for i in range(MANY): refuse(hass)
+    await asyncio.sleep(0.3); await r.fire("disarm", "1234", 9); await asyncio.sleep(2)
+    m = [x for _, x in r.sent()]; assert r.state() == "disarmed" and {"transaction": 9, "mode": "disarm"} in m
+    assert sum(x["mode"] == "not_ready" for x in m) <= 10   # and the keypad is not flooded
+
+def notifications(hass):
+    from homeassistant.components import persistent_notification as pn
+    return [n for n in pn._async_get_or_create_notifications(hass).values() if "keypad" in n["notification_id"]]
+
+async def test_warning_about_stuck_actions(stuck_rig, hass):
+    async_mock_service(hass, "test", "started")
+    r = await stuck_rig(inputs={"duress_code": "6666", "duress_alarmo_code": "1234", "duress_action": STUCK})
+    for i in range(5): await r.fire("away", "6666")
+    await asyncio.sleep(0.5); assert notifications(hass) == []
+    for i in range(10): await r.fire("away", "6666")
+    await asyncio.sleep(0.5); n = notifications(hass); assert len(n) == 1
+    assert "duress" not in (n[0]["title"] + n[0]["message"]).lower()   # must not give the duress code away
